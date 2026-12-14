@@ -52,22 +52,22 @@ class LLMEngine:
     def step(self):
         observer = self.step_observer  # 取本步的回调引用，下一步可换成其他观察器。
         if observer is not None:  # 只在观测开启时采集附加数据。
-            start_ns = perf_counter_ns()  # 在本步调度前开始计时。
-            prefix_before = self.scheduler.prefix_hit_tokens  # 保存首轮命中初值以求当步增量。
-            resume_before = self.scheduler.resume_hit_tokens  # 记录步前累计值，稍后用差值统计本步重调度省下的 token。
-            preemptions_before = self.scheduler.preemptions  # 避免将之前步骤的抢占重复归入本步。
+            start_ns = perf_counter_ns()  # 把调度、模型执行和结果提交都算进步耗时，便于用实际步延迟衡量引擎吞吐。
+            prefix_before = self.scheduler.prefix_hit_tokens  # 调度器跨步累计命中量，先存起点才能隔离本步命中与预热历史。
+            resume_before = self.scheduler.resume_hit_tokens  # 抢占后的请求可能在本步重新入队并命中，比较调度前后才能量出本步省下的重算。
+            preemptions_before = self.scheduler.preemptions  # 抢占发生在 schedule 内，以步前后的差值衡量本步资源不足造成的抢占。
 
         seqs, is_prefill = self.scheduler.schedule()
-        query_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else len(seqs)  # 在后处理清零前取 Prefill 长度，单 token Decode 每个请求算一行。
+        query_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else len(seqs)  # 后处理会清零计划长度，先保存实际计算的输入行数，供 Prefill 吞吐作分子。Decode 每个请求输入一行。
         num_tokens = query_tokens if is_prefill else -query_tokens  # 维持旧接口的符号约定。
         if observer is not None:  # 只在观测开启时采集附加数据。
-            before = [seq.num_completion_tokens for seq in seqs]  # 保存每个请求的已提交长度，用于识别本步实际输出。
-            used_after_schedule = len(self.scheduler.block_manager.used_block_ids)  # 在完成请求回收之前采样物理占用。
+            before = [seq.num_completion_tokens for seq in seqs]  # 中间 Prefill chunk 也可能返回候选，比较前后生成长度才能确认引擎实际提交了哪些输出。
+            used_after_schedule = len(self.scheduler.block_manager.used_block_ids)  # 判断执行批次时离 KV 容量上限还有多少余量。调度已保留本步用块，后处理会释放刚结束的请求，回收后再数会漏掉这些执行时仍需要的块。
 
         token_ids = self.model_runner.call("run", seqs, is_prefill)
         self.scheduler.postprocess(seqs, token_ids, is_prefill)
         if observer is not None:  # 只在观测开启时采集附加数据。
-            end_ns = perf_counter_ns()  # 本步后处理已提交 token，记录其可见时间。
+            end_ns = perf_counter_ns()  # 首 token 和相邻 token 的延迟以引擎提交为准，拿到模型候选时它还可能被后处理丢弃。
             scheduler = self.scheduler  # 从本引擎调度器获取缓存指标和队列状态。
             manager = scheduler.block_manager  # 读取本轮实际允许调度的物理块容量。
             observer(StepStats(  # 提交快照，观测完成后仍返回原 step 结果。
@@ -77,15 +77,15 @@ class LLMEngine:
                 query_tokens=query_tokens,  # 转交后处理尚未清零时取出的实际前向行数。
                 committed_ids=tuple(  # 只收集实际增加生成长度的请求 ID。
                     seq.seq_id for seq, count in zip(seqs, before, strict=True)  # 按当前批次的原始顺序逐请求对照。
-                    if seq.num_completion_tokens > count  # 部分 Prefill 的候选未追加，因此不会记为提交。
+                    if seq.num_completion_tokens > count  # 只有生成长度增加才产出可见 token，以免中间 Prefill chunk 虚增吞吐或提前记录 TTFT。
                 ),
                 prefix_hit_tokens=scheduler.prefix_hit_tokens - prefix_before,  # 预热累计量被前后差值消除。
                 resume_hit_tokens=scheduler.resume_hit_tokens - resume_before,  # 用步前后的差值统计本步被抢占请求复用的前缀 token。
                 preemptions=scheduler.preemptions - preemptions_before,  # 统计本次计划中实际驱逐的请求。
-                waiting=len(scheduler.waiting),  # 统计提交后仍在等候的序列数。
-                running=len(scheduler.running),  # 统计提交后尚未结束的活跃序列数。
-                used_blocks=used_after_schedule,  # 使用调度后、回收前采得的物理占用。
-                capacity_blocks=len(manager.blocks),  # 从逻辑分配器取本轮容量。
+                waiting=len(scheduler.waiting),  # 提交后仍等待的请求数反映本步未消化的排队压力。
+                running=len(scheduler.running),  # 只保留还要继续执行的请求，用于解释后续 Decode 的并发量。
+                used_blocks=used_after_schedule,  # 沿用本步执行前快照，保留完成请求在释放之前对 KV 容量的占用。
+                capacity_blocks=len(manager.blocks),  # 与 used_blocks 对照衡量容量余量。压力场景限制调度器能用的块数，GPU 张量仍按原大小预分配。
             ))
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
         return outputs, num_tokens

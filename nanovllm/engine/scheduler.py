@@ -46,7 +46,7 @@ class Scheduler:
                 break
             if not seq.block_table:
                 self.block_manager.allocate(seq, num_cached_blocks)
-                hit_tokens = num_cached_blocks * self.block_size  # 分配成功后将命中的物理块数换算为 token 数。
+                hit_tokens = num_cached_blocks * self.block_size  # 成功绑定块之后才计跳过的 token，避免把因容量不足而未被接纳的候选命中也算进去。
                 if seq.num_completion_tokens:  # 当前抢占只发生在 Decode。此处有已生成 token，说明这是被抢占后重新分配 KV。
                     self.resume_hit_tokens += hit_tokens  # 这些 token 是重新调度时省下的计算，单列累计，不再计入新请求的首轮前缀命中率。
                 else:  # 尚无已提交输出，计入新请求首次分配。
@@ -81,7 +81,7 @@ class Scheduler:
         return scheduled_seqs, False
 
     def preempt(self, seq: Sequence):
-        self.preemptions += 1  # 只在执行抢占时增加一次。
+        self.preemptions += 1  # 衡量实际被中断的请求次数。单纯探测块数不足、尚未让出 KV 时不记抢占。
         seq.status = SequenceStatus.WAITING
         seq.is_prefill = True
         self.block_manager.deallocate(seq)

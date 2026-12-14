@@ -236,7 +236,7 @@ def main() -> None:  # 初始化一次引擎，再选择计时模式或数值探
         return  # 跳过性能场景与性能计时路径。
 
     rows = make_workload(args, llm.scheduler.block_size, config.hf_config.vocab_size)  # 构造或者读取本轮固定输入。
-    capacity = min(3, config.num_kvcache_blocks) if args.scenario == "pressure" else config.num_kvcache_blocks  # 压力场景仅缩小可调度块 ID 的范围。
+    capacity = min(3, config.num_kvcache_blocks) if args.scenario == "pressure" else config.num_kvcache_blocks  # 压缩调度器可用块数以稳定触发抢占，保持模型及 CUDA Graph 配置相同，便于归因到 KV 容量。
     validate_workload(rows, config.hf_config.vocab_size, config.max_model_len, capacity, llm.scheduler.block_size)  # 在进队列前检查 token 与资源上界。
     write_json(args.output / "requests.json", rows)  # 保存实际输入 token 清单，供冷热场景与不同执行配置复跑。
 

@@ -15,8 +15,8 @@ class StepStats:  # 一次同步推理的观测快照，供离线汇总。
     preemptions: int = 0  # 本步实际发生的抢占次数。
     waiting: int = 0  # 提交后等待队列的长度。
     running: int = 0  # 提交后运行队列的长度。
-    used_blocks: int = 0  # 调度后、释放前占用的物理块数。
-    capacity_blocks: int = 0  # 本轮允许调度使用的物理块总数。
+    used_blocks: int = 0  # 已被活跃请求引用的物理块数，在调度完成后取样以覆盖本步新增块，在释放前取样以保留刚结束请求的占用。
+    capacity_blocks: int = 0  # 调度器可用的块上限，用来判断占用离满载还有多远。它可以小于 GPU 上预分配的块数。
 
 
 def _percentiles_ms(samples_ns: list[int]) -> dict[str, int | float | None]:  # 返回毫秒分位数与样本数，空样本的分位数为 None。
@@ -44,7 +44,7 @@ def summarize(  # 测量结束后，把步记录和请求时间汇总成指标�
         elapsed = step.end_ns - step.start_ns  # 计算当步经过时间，单位 ns。
         if step.phase == "prefill":  # 本阶段按实际输入行计吞吐。
             prefill_ns += elapsed  # 只累计 Prefill 步的时间。
-            prefill_tokens += step.query_tokens  # 缓存直接跳过的行不计入计算量。
+            prefill_tokens += step.query_tokens  # 只计模型实际执行的行，避免热缓存把 Prefill 计算吞吐虚增。
         else:  # 当前同步调度中，其余步骤均为 Decode。
             decode_ns += elapsed  # 只累计 Decode 步的时间。
             decode_tokens += len(step.committed_ids)  # Decode 吞吐按实际提交计，不计 Prefill 首 token。
@@ -69,9 +69,9 @@ def summarize(  # 测量结束后，把步记录和请求时间汇总成指标�
         "prefix_hit_tokens": hits,  # 累计首次分配命中的 token 数。
         "prefix_hit_ratio": hits / prompt_tokens if prompt_tokens else None,  # 以接纳的原始 token 数计首轮复用比例。
         "resume_hit_tokens": sum(step.resume_hit_tokens for step in steps),  # 单独报告被抢占请求重新调度时省下的前向量，不纳入新请求的首轮命中率。
-        "preemptions": sum(step.preemptions for step in steps),  # 累计真正执行的抢占次数。
+        "preemptions": sum(step.preemptions for step in steps),  # 用于解释 KV 紧张是否已经打断请求。高块占用本身只说明余量小。
         "peak_waiting": max((step.waiting for step in steps), default=0),  # 取各步提交后等待数的峰值。
         "peak_running": max((step.running for step in steps), default=0),  # 取各步提交后运行数的峰值。
-        "peak_kv_blocks": max((step.used_blocks for step in steps), default=0),  # 按物理块数记录峰值，共享引用只占一块。
-        "kv_capacity_blocks": steps[0].capacity_blocks if steps else 0,  # 保存本轮固定容量，无步骤时为 0。
+        "peak_kv_blocks": max((step.used_blocks for step in steps), default=0),  # 取各步执行前的最高占用，结合容量和抢占次数判断是否受 KV 块限制。多个请求引用同一物理块时只计一块。
+        "kv_capacity_blocks": steps[0].capacity_blocks if steps else 0,  # 提供峰值的对照上限，让不同容量下的相同块数可解释。无步骤时用 0。
     }
