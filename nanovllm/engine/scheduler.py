@@ -15,6 +15,9 @@ class Scheduler:
         self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
+        self.prefix_hit_tokens = 0  # 累计新请求首次分配 KV 时，通过复用完整前缀块跳过的 token 数。
+        self.resume_hit_tokens = 0  # 累计被抢占的请求重新调度时，从仍可用的完整前缀 KV 块复用、无需重算的 token 数。
+        self.preemptions = 0  # 累积已发生的抢占事件。
 
     def is_finished(self):
         return not self.waiting and not self.running
@@ -43,6 +46,11 @@ class Scheduler:
                 break
             if not seq.block_table:
                 self.block_manager.allocate(seq, num_cached_blocks)
+                hit_tokens = num_cached_blocks * self.block_size  # 分配成功后将命中的物理块数换算为 token 数。
+                if seq.num_completion_tokens:  # 当前抢占只发生在 Decode。此处有已生成 token，说明这是被抢占后重新分配 KV。
+                    self.resume_hit_tokens += hit_tokens  # 这些 token 是重新调度时省下的计算，单列累计，不再计入新请求的首轮前缀命中率。
+                else:  # 尚无已提交输出，计入新请求首次分配。
+                    self.prefix_hit_tokens += hit_tokens  # 没有已生成 token，按新请求首次分配 KV 统计前缀命中。
             seq.num_scheduled_tokens = min(num_tokens, remaining)
             num_batched_tokens += seq.num_scheduled_tokens
             if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
@@ -73,6 +81,7 @@ class Scheduler:
         return scheduled_seqs, False
 
     def preempt(self, seq: Sequence):
+        self.preemptions += 1  # 只在执行抢占时增加一次。
         seq.status = SequenceStatus.WAITING
         seq.is_prefill = True
         self.block_manager.deallocate(seq)

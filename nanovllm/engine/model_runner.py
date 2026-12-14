@@ -219,6 +219,14 @@ class ModelRunner:
         reset_context()
         return token_ids
 
+    def inspect_logits(self, seqs: list[Sequence], is_prefill: bool) -> torch.Tensor | None:  # 全 TP 组跑前向，只有 rank 0 返回 CPU float32 [请求数, 词表大小]。
+        try:  # 执行操作，并确保退出时清理临时状态。
+            input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)  # 按阶段打包有效 token 与绝对位置。
+            logits = self.run_model(input_ids, positions, is_prefill)  # 复用正常前向，写本步 KV 并按有效请求行输出。
+            return logits.to(device="cpu", dtype=torch.float32) if self.rank == 0 else None  # 只有 rank 0 把完整词表数据交给探针。
+        finally:  # 确保成功和异常路径都会执行清理。
+            reset_context()  # 释放当前批次的全局元数据，异常时也执行。
+
     @torch.inference_mode()
     def capture_cudagraph(self):
         config = self.config

@@ -1,11 +1,12 @@
 import atexit
 from dataclasses import fields
-from time import perf_counter
+from time import perf_counter, perf_counter_ns  # 保留原进度计时，另用纳秒时钟记录提交。
 from tqdm.auto import tqdm
 from transformers import AutoTokenizer
 import torch.multiprocessing as mp
 
 from nanovllm.config import Config
+from nanovllm.benchmark_stats import StepStats  # 引入引擎对外发送的步记录类型。
 from nanovllm.sampling_params import SamplingParams
 from nanovllm.engine.sequence import Sequence
 from nanovllm.engine.scheduler import Scheduler
@@ -14,7 +15,8 @@ from nanovllm.engine.model_runner import ModelRunner
 
 class LLMEngine:
 
-    def __init__(self, model, **kwargs):
+    def __init__(self, model, *, step_observer=None, **kwargs):  # 允许基准订阅完成步，默认沿用原推理路径。
+        self.step_observer = step_observer  # 由引擎持有可选回调，测量时通常传列表 append。
         config_fields = {field.name for field in fields(Config)}
         config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
         config = Config(model, **config_kwargs)
@@ -45,12 +47,46 @@ class LLMEngine:
             prompt = self.tokenizer.encode(prompt)
         seq = Sequence(prompt, sampling_params)
         self.scheduler.add(seq)
+        return seq.seq_id  # 把生成的 ID 返回给基准关联到达与输出。
 
     def step(self):
+        observer = self.step_observer  # 取本步的回调引用，下一步可换成其他观察器。
+        if observer is not None:  # 只在观测开启时采集附加数据。
+            start_ns = perf_counter_ns()  # 在本步调度前开始计时。
+            prefix_before = self.scheduler.prefix_hit_tokens  # 保存首轮命中初值以求当步增量。
+            resume_before = self.scheduler.resume_hit_tokens  # 记录步前累计值，稍后用差值统计本步重调度省下的 token。
+            preemptions_before = self.scheduler.preemptions  # 避免将之前步骤的抢占重复归入本步。
+
         seqs, is_prefill = self.scheduler.schedule()
-        num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
+        query_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else len(seqs)  # 在后处理清零前取 Prefill 长度，单 token Decode 每个请求算一行。
+        num_tokens = query_tokens if is_prefill else -query_tokens  # 维持旧接口的符号约定。
+        if observer is not None:  # 只在观测开启时采集附加数据。
+            before = [seq.num_completion_tokens for seq in seqs]  # 保存每个请求的已提交长度，用于识别本步实际输出。
+            used_after_schedule = len(self.scheduler.block_manager.used_block_ids)  # 在完成请求回收之前采样物理占用。
+
         token_ids = self.model_runner.call("run", seqs, is_prefill)
         self.scheduler.postprocess(seqs, token_ids, is_prefill)
+        if observer is not None:  # 只在观测开启时采集附加数据。
+            end_ns = perf_counter_ns()  # 本步后处理已提交 token，记录其可见时间。
+            scheduler = self.scheduler  # 从本引擎调度器获取缓存指标和队列状态。
+            manager = scheduler.block_manager  # 读取本轮实际允许调度的物理块容量。
+            observer(StepStats(  # 提交快照，观测完成后仍返回原 step 结果。
+                phase="prefill" if is_prefill else "decode",  # 把布尔阶段转成记录使用的固定标记。
+                start_ns=start_ns,  # 带上调度前的起点。
+                end_ns=end_ns,  # 带上状态提交后的时刻。
+                query_tokens=query_tokens,  # 转交后处理尚未清零时取出的实际前向行数。
+                committed_ids=tuple(  # 只收集实际增加生成长度的请求 ID。
+                    seq.seq_id for seq, count in zip(seqs, before, strict=True)  # 按当前批次的原始顺序逐请求对照。
+                    if seq.num_completion_tokens > count  # 部分 Prefill 的候选未追加，因此不会记为提交。
+                ),
+                prefix_hit_tokens=scheduler.prefix_hit_tokens - prefix_before,  # 预热累计量被前后差值消除。
+                resume_hit_tokens=scheduler.resume_hit_tokens - resume_before,  # 用步前后的差值统计本步被抢占请求复用的前缀 token。
+                preemptions=scheduler.preemptions - preemptions_before,  # 统计本次计划中实际驱逐的请求。
+                waiting=len(scheduler.waiting),  # 统计提交后仍在等候的序列数。
+                running=len(scheduler.running),  # 统计提交后尚未结束的活跃序列数。
+                used_blocks=used_after_schedule,  # 使用调度后、回收前采得的物理占用。
+                capacity_blocks=len(manager.blocks),  # 从逻辑分配器取本轮容量。
+            ))
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
         return outputs, num_tokens
 
